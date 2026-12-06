@@ -1,4 +1,4 @@
-$adb = 'C:\Users\jbasc\AppData\Local\Android\Sdk\platform-tools\adb.exe'
+$adb = "$env:LOCALAPPDATA\Android\Sdk\platform-tools\adb.exe"
 # Clear logcat and get fresh output after a moment
 & $adb logcat -c
 Start-Sleep -Seconds 3
