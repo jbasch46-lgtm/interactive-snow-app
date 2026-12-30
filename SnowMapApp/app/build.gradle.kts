@@ -14,8 +14,8 @@ android {
         applicationId = "com.example.snowmap"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -79,6 +79,9 @@ dependencies {
     implementation(libs.retrofit)
     implementation(libs.okhttp)
     implementation(libs.okhttp.logging.interceptor)
+
+    // Test
+    testImplementation(libs.junit)
 
     // Location
     implementation(libs.play.services.location)

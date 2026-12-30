@@ -2,47 +2,70 @@ package com.example.snowmap.data.remote
 
 import com.example.snowmap.data.model.MapBounds
 import com.example.snowmap.data.model.MapRequest
+import java.time.LocalDateTime
+import java.util.Locale
+import kotlin.math.roundToInt
 
+/** Addresses of NOHRSC's maps and data files. */
 object NohrscRepository {
 
-    private const val BASE = "https://www.nohrsc.noaa.gov/interactive/html"
+    private const val SITE = "https://www.nohrsc.noaa.gov"
+    private const val PAGES = "$SITE/interactive/html"
+    private const val MAX_IMAGE_PX = 1200
 
+    /** The layer in plain legend colours, without terrain, to lay over the app's own map. */
     fun mapImageUrl(req: MapRequest): String {
-        val b = req.bounds
-        return buildString {
-            append("$BASE/map_only.php?")
-            append("var=${req.layer.apiVar}")
-            append("&dy=${req.date.year}")
-            append("&dm=${req.date.monthValue.toString().padStart(2, '0')}")
-            append("&dd=${req.date.dayOfMonth.toString().padStart(2, '0')}")
-            append("&dh=${req.hour.toString().padStart(2, '0')}")
-            append("&min_x=%.4f".format(b.minX))
-            append("&min_y=%.4f".format(b.minY))
-            append("&max_x=%.4f".format(b.maxX))
-            append("&max_y=%.4f".format(b.maxY))
-            append("&bgvar=dem")
-            append("&shdvar=shading")
-            append("&width=${req.widthPx}")
-            append("&height=${req.heightPx}")
-            append("&metric=${if (req.metric) 1 else 0}")
-            append("&palette=${req.palette}")
-            append("&font=0&lbl=m&extents=us&snap=1")
-        }
+        val (w, h) = imageSize(req)
+        return "$PAGES/map_only.php?var=${req.layer.apiVar}" + timeParams(req.validTime) +
+            boundsParams(req.bounds) + "&bgvar=none&shdvar=none&width=$w&height=$h" + style(req)
     }
 
-    fun legendUrl(req: MapRequest): String =
-        "$BASE/legend.php?var=${req.layer.apiVar}&bgvar=dem" +
-        "&width=152&height=402&metric=${if (req.metric) 1 else 0}&palette=${req.palette}"
+    /** NOHRSC's own map page, which names the legend for this layer and day. */
+    fun mapPageUrl(req: MapRequest): String =
+        "$PAGES/map.html?var=${req.layer.apiVar}" + timeParams(req.validTime) +
+            boundsParams(MapBounds.NORTHEAST) + "&bgvar=none&shdvar=none&width=600&height=400" + style(req)
+
+    fun legendUrlIn(page: String): String? =
+        Regex("""src="(legend\.php\?[^"]+)"""").find(page)
+            ?.let { "$PAGES/" + it.groupValues[1].replace("&amp;", "&") }
+
+    /** The modeled snow depth grid; without a time, the newest one. */
+    fun gridUrl(validTime: LocalDateTime?): String {
+        val time = validTime?.let { t ->
+            "TTNATS%04d%02d%02d%02dHP001".format(Locale.US, t.year, t.monthValue, t.dayOfMonth, t.hour)
+        } ?: "_latest"
+        return "$SITE/pub/products/collaborators/zz_ssmv11036tS__T0001$time.nc"
+    }
+
+    /**
+     * NOHRSC draws a degree equally long both ways and silently widens any box that does not
+     * match, so ask for that shape; the app stretches it to its own map. Also keep it below the
+     * height at which the server cuts the image off.
+     */
+    fun imageSize(req: MapRequest): Pair<Int, Int> {
+        val height = req.widthPx * req.bounds.latRange / req.bounds.lonRange
+        val scale = minOf(1.0, MAX_IMAGE_PX / maxOf(req.widthPx.toDouble(), height))
+        return (req.widthPx * scale).roundToInt() to (height * scale).roundToInt()
+    }
+
+    /** Without a date NOHRSC draws its most recent map. */
+    private fun timeParams(validTime: LocalDateTime?): String = validTime?.let { t ->
+        "&dy=%d&dm=%02d&dd=%02d&dh=%02d".format(Locale.US, t.year, t.monthValue, t.dayOfMonth, t.hour)
+    }.orEmpty()
+
+    private fun boundsParams(b: MapBounds) =
+        "&min_x=%.4f&min_y=%.4f&max_x=%.4f&max_y=%.4f".format(Locale.US, b.minX, b.minY, b.maxX, b.maxY)
+
+    private fun style(req: MapRequest) =
+        "&metric=${if (req.metric) 1 else 0}&palette=0&extents=us&snap=1"
 }
 
 object BoundsCalculator {
 
     /**
-     * Applies pan (in pixels) and zoom (scale factor around a focus pixel) to a MapBounds.
-     * [panX]/[panY] are the total pixel delta from gesture start (positive panX = dragged right).
-     * [scale] is the cumulative zoom factor (>1 = zoom in).
-     * [cx]/[cy] are the focus pixel coordinates (pinch centroid).
-     * [w]/[h] are the image dimensions in pixels.
+     * Moves [bounds] by one gesture step: a pan in pixels (positive = dragged right/down) and a
+     * zoom ([scale] > 1 = zoom in) that keeps the place under the focus pixel ([cx], [cy]) still.
+     * [w]/[h] are the size of the map on screen. Both axes always keep the same scale.
      */
     fun applyPanAndZoom(
         bounds: MapBounds,
@@ -54,42 +77,21 @@ object BoundsCalculator {
         w: Int,
         h: Int
     ): MapBounds {
-        if (w == 0 || h == 0) return bounds
+        if (w <= 0 || h <= 0 || scale <= 0f) return bounds
 
-        val lonPerPx = bounds.lonRange / w
-        val latPerPx = bounds.latRange / h
+        val degPerPx = bounds.lonRange / w
+        // Place under the fingers before the pan
+        val focusLon = bounds.minX + (cx - panX) * degPerPx
+        val focusLat = bounds.maxY - (cy - panY) * degPerPx / MapBounds.LAT_STRETCH
 
-        // Apply pan first
-        val pannedMinX = bounds.minX - panX * lonPerPx
-        val pannedMaxX = bounds.maxX - panX * lonPerPx
-        // Y axis: positive pan (drag down) → view shifts up → min/maxY increase
-        val pannedMinY = bounds.minY + panY * latPerPx
-        val pannedMaxY = bounds.maxY + panY * latPerPx
+        val maxLon = minOf(
+            MapBounds.MAX_LON_RANGE,
+            (MapBounds.ABS_MAX_Y - MapBounds.ABS_MIN_Y) * MapBounds.LAT_STRETCH * w / h
+        )
+        val newDegPerPx = (bounds.lonRange / scale).coerceIn(MapBounds.MIN_RANGE, maxLon) / w
 
-        val pannedBounds = MapBounds(pannedMinX, pannedMaxX, pannedMinY, pannedMaxY)
-
-        // Apply zoom around focus point
-        val clampedScale = scale.coerceIn(0.1f, 20f)
-        val lonRange = pannedBounds.lonRange
-        val latRange = pannedBounds.latRange
-
-        val newLonRange = (lonRange / clampedScale).coerceIn(MapBounds.MIN_RANGE, MapBounds.MAX_LON_RANGE)
-        val newLatRange = (latRange / clampedScale).coerceIn(MapBounds.MIN_RANGE, MapBounds.MAX_LAT_RANGE)
-
-        // The focus point as fraction of image width/height
-        val fracX = (cx / w).coerceIn(0f, 1f)
-        val fracY = (cy / h).coerceIn(0f, 1f)
-
-        // Convert focus pixel to lon/lat in the panned bounds
-        val focusLon = pannedBounds.minX + fracX * lonRange
-        // Y is flipped: top of image = maxY, bottom = minY
-        val focusLat = pannedBounds.maxY - fracY * latRange
-
-        val zoomedMinX = focusLon - fracX * newLonRange
-        val zoomedMaxX = focusLon + (1.0 - fracX) * newLonRange
-        val zoomedMinY = focusLat - (1.0 - fracY) * newLatRange
-        val zoomedMaxY = focusLat + fracY * newLatRange
-
-        return MapBounds(zoomedMinX, zoomedMaxX, zoomedMinY, zoomedMaxY).clamp()
+        val minX = focusLon - cx * newDegPerPx
+        val maxY = focusLat + cy * newDegPerPx / MapBounds.LAT_STRETCH
+        return MapBounds(minX, minX + w * newDegPerPx, maxY - h * newDegPerPx / MapBounds.LAT_STRETCH, maxY).clamp()
     }
 }

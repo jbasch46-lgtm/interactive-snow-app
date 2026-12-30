@@ -10,7 +10,11 @@ import com.example.snowmap.data.model.MapLayer
 import com.example.snowmap.data.model.MapRequest
 import com.example.snowmap.data.remote.BoundsCalculator
 import com.example.snowmap.data.remote.NohrscRepository
+import com.example.snowmap.data.remote.NoGridException
+import com.example.snowmap.data.remote.SnowGrid
+import com.example.snowmap.data.remote.SnowRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -19,11 +23,24 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import java.io.IOException
 import java.time.LocalDate
 import javax.inject.Inject
 
+/** Where the depth numbers and the snow on the map come from. */
+sealed interface GridState {
+    data object Loading : GridState
+    data object Failed : GridState
+    /** Too long ago: NOAA only has pictures left. */
+    data object PicturesOnly : GridState
+    data class Ready(val grid: SnowGrid) : GridState
+}
+
 @HiltViewModel
-class MapViewModel @Inject constructor() : ViewModel() {
+class MapViewModel @Inject constructor(
+    private val snow: SnowRepository
+) : ViewModel() {
 
     // --- Core map request state ---
     private val _request = MutableStateFlow(MapRequest())
@@ -35,99 +52,89 @@ class MapViewModel @Inject constructor() : ViewModel() {
         .distinctUntilChanged()
         .stateIn(viewModelScope, SharingStarted.Eagerly, "")
 
-    val legendUrl: StateFlow<String> = _request
-        .map { NohrscRepository.legendUrl(it) }
-        .distinctUntilChanged()
-        .stateIn(viewModelScope, SharingStarted.Eagerly, "")
-
-    // --- Transient gesture state (GPU-only graphicsLayer transforms) ---
-    // These provide instant visual feedback during an active gesture.
-    // They are reset to identity on gesture end.
-    var pendingScale by mutableStateOf(1f)
-        private set
-    var pendingOffsetX by mutableStateOf(0f)
-        private set
-    var pendingOffsetY by mutableStateOf(0f)
+    /**
+     * What the screen shows right now. It follows the fingers during a gesture; the request
+     * (and so the download) only catches up when the fingers lift.
+     */
+    var viewBounds by mutableStateOf(MapBounds.NORTHEAST)
         private set
 
-    // --- Image layout size (set from BoxWithConstraints) ---
-    private var imageWidthPx: Int = 800
-    private var imageHeightPx: Int = 500
+    // --- Map size on screen ---
+    private var mapWidthPx = 0
+    private var mapHeightPx = 0
+
+    // --- Snow depth grid ---
+    var gridState by mutableStateOf<GridState>(GridState.Loading)
+        private set
+    /** The last grid that loaded. It keeps land and water on the map while another one loads. */
+    var lastGrid by mutableStateOf<SnowGrid?>(null)
+        private set
+    private var gridJob: Job? = null
+
+    /** Null while closed or loading. */
+    var legendUrl by mutableStateOf<String?>(null)
+        private set
+    private var legendJob: Job? = null
 
     // --- UI state ---
-    var showLayerSheet by mutableStateOf(false)
+    var showOptions by mutableStateOf(false)
         private set
+
+    /** Closed when the app opens, so the map has the whole screen. */
+    var showLegend by mutableStateOf(false)
+        private set
+
+    init {
+        loadGrid()
+    }
 
     // --- Actions ---
 
-    fun selectLayer(layer: MapLayer) = updateRequest { copy(layer = layer) }
+    fun selectLayer(layer: MapLayer) {
+        updateRequest { copy(layer = layer) }
+        loadLegend()
+    }
+
+    fun toggleLegend() {
+        showLegend = !showLegend
+        loadLegend()
+    }
 
     fun setDate(date: LocalDate) {
-        val clamped = date.coerceIn(MapRequest.EARLIEST_DATE, LocalDate.now())
-        updateRequest { copy(date = clamped) }
+        updateRequest { copy(validTime = MapRequest.timeOn(date)) }
+        loadGrid()
+        loadLegend()
     }
 
-    fun setHour(hour: Int) {
-        require(hour in MapRequest.VALID_HOURS) { "Hour must be one of ${MapRequest.VALID_HOURS}" }
-        updateRequest { copy(hour = hour) }
+    fun stepDay(days: Long) =
+        setDate((_request.value.validTime?.toLocalDate() ?: LocalDate.now()).plusDays(days))
+
+    fun setMetric(metric: Boolean) {
+        updateRequest { copy(metric = metric) }
+        loadLegend()
     }
 
-    fun toggleMetric() = updateRequest { copy(metric = !metric) }
-
-    fun stepDateForward() = setDate(_request.value.date.plusDays(1))
-
-    fun stepDateBack() = setDate(_request.value.date.minusDays(1))
-
-    fun resetView() = updateRequest { copy(bounds = MapBounds.CONUS_DEFAULT) }
+    fun showArea(area: MapBounds) = moveTo(area)
 
     fun setImageSize(widthPx: Int, heightPx: Int) {
-        if (widthPx > 0 && heightPx > 0 &&
-            (widthPx != imageWidthPx || heightPx != imageHeightPx)
-        ) {
-            imageWidthPx = widthPx
-            imageHeightPx = heightPx
-            updateRequest { copy(widthPx = widthPx, heightPx = heightPx) }
-        }
+        if (widthPx <= 0 || heightPx <= 0 || (widthPx == mapWidthPx && heightPx == mapHeightPx)) return
+        mapWidthPx = widthPx
+        mapHeightPx = heightPx
+        viewBounds = viewBounds.withAspect(widthPx, heightPx)
+        updateRequest { copy(widthPx = widthPx, heightPx = heightPx, bounds = viewBounds) }
     }
 
-    /** Called every frame during a gesture to update the visual-only transform. */
-    fun updatePendingTransform(panX: Float, panY: Float, scale: Float) {
-        pendingScale = scale.coerceIn(0.2f, 5f)
-        pendingOffsetX = panX
-        pendingOffsetY = panY
-    }
-
-    /**
-     * Called once when the user lifts all fingers.
-     * Resets visual transforms and fires a new map request with updated bounds.
-     */
-    fun onGestureEnd(
-        totalPanX: Float,
-        totalPanY: Float,
-        totalScale: Float,
-        focusCx: Float,
-        focusCy: Float
-    ) {
-        // Reset visual state first so the new image loads without any transform
-        pendingScale = 1f
-        pendingOffsetX = 0f
-        pendingOffsetY = 0f
-
-        val newBounds = BoundsCalculator.applyPanAndZoom(
-            bounds = _request.value.bounds,
-            panX = totalPanX,
-            panY = totalPanY,
-            scale = totalScale,
-            cx = focusCx,
-            cy = focusCy,
-            w = imageWidthPx,
-            h = imageHeightPx
+    fun onGesture(panX: Float, panY: Float, zoom: Float, cx: Float, cy: Float) {
+        viewBounds = BoundsCalculator.applyPanAndZoom(
+            viewBounds, panX, panY, zoom, cx, cy, mapWidthPx, mapHeightPx
         )
-        updateRequest { copy(bounds = newBounds) }
     }
 
-    fun openLayerSheet() { showLayerSheet = true }
-    fun closeLayerSheet() { showLayerSheet = false }
+    /** Fingers lifted: download the map for where the view ended up. */
+    fun onGestureEnd() = updateRequest { copy(bounds = viewBounds) }
+
+    fun openOptions() { showOptions = true }
+    fun closeOptions() { showOptions = false }
 
     /**
      * Centers the map on [lat]/[lon] with a ~100 mile radius visible.
@@ -137,13 +144,54 @@ class MapViewModel @Inject constructor() : ViewModel() {
     fun centerOnLocation(lat: Double, lon: Double) {
         val halfLat = 1.45  // ~100 miles in degrees latitude
         val halfLon = halfLat / Math.cos(Math.toRadians(lat)).coerceIn(0.1, 1.0)
-        val newBounds = MapBounds(
-            minX = lon - halfLon,
-            maxX = lon + halfLon,
-            minY = lat - halfLat,
-            maxY = lat + halfLat
-        ).clamp()
-        updateRequest { copy(bounds = newBounds) }
+        moveTo(MapBounds(lon - halfLon, lon + halfLon, lat - halfLat, lat + halfLat))
+    }
+
+    /** Brings a place under the cross in the middle of the map. */
+    fun centerOn(lat: Double, lon: Double) {
+        val dLon = lon - viewBounds.centerLon
+        val dLat = lat - viewBounds.centerLat
+        moveTo(with(viewBounds) { MapBounds(minX + dLon, maxX + dLon, minY + dLat, maxY + dLat) })
+    }
+
+    fun loadGrid() {
+        gridJob?.cancel()
+        gridState = GridState.Loading
+        val time = _request.value.validTime
+        gridJob = viewModelScope.launch {
+            gridState = try {
+                val grid = snow.grid(time)
+                lastGrid = grid
+                GridState.Ready(grid)
+            } catch (e: NoGridException) {
+                GridState.PicturesOnly
+            } catch (e: IOException) {
+                GridState.Failed
+            }
+            loadLegend()
+        }
+    }
+
+    private fun loadLegend() {
+        legendJob?.cancel()
+        legendUrl = null
+        if (!showLegend || !showsPicture) return
+        legendJob = viewModelScope.launch {
+            legendUrl = try {
+                snow.legendUrl(_request.value)
+            } catch (e: IOException) {
+                null
+            }
+        }
+    }
+
+    /** True when the map is one of NOAA's pictures instead of the depth grid. */
+    val showsPicture: Boolean
+        get() = _request.value.layer != MapLayer.SNOW_DEPTH || gridState == GridState.PicturesOnly
+
+    private fun moveTo(bounds: MapBounds) {
+        viewBounds = bounds.withAspect(mapWidthPx, mapHeightPx)
+        updateRequest { copy(bounds = viewBounds) }
     }
 
     private fun updateRequest(transform: MapRequest.() -> MapRequest) {
