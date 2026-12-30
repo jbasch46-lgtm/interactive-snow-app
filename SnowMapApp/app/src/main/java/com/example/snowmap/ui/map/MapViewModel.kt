@@ -10,20 +10,28 @@ import com.example.snowmap.data.model.MapLayer
 import com.example.snowmap.data.model.MapRequest
 import com.example.snowmap.data.remote.BoundsCalculator
 import com.example.snowmap.data.remote.NohrscRepository
+import com.example.snowmap.data.remote.SnowPointRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.transformLatest
 import kotlinx.coroutines.flow.update
+import java.io.IOException
 import java.time.LocalDate
 import javax.inject.Inject
 
 @HiltViewModel
-class MapViewModel @Inject constructor() : ViewModel() {
+class MapViewModel @Inject constructor(
+    private val snowPoints: SnowPointRepository
+) : ViewModel() {
 
     // --- Core map request state ---
     private val _request = MutableStateFlow(MapRequest())
@@ -39,6 +47,36 @@ class MapViewModel @Inject constructor() : ViewModel() {
         .map { NohrscRepository.legendUrl(it) }
         .distinctUntilChanged()
         .stateIn(viewModelScope, SharingStarted.Eagerly, "")
+
+    // --- Snow numbers at the crosshair (the center of the map) ---
+    private val pointRetry = MutableStateFlow(0)
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val point: StateFlow<PointState> = combine(
+        _request.map { it.bounds.centerLat to it.bounds.centerLon }.distinctUntilChanged(),
+        pointRetry
+    ) { center, _ -> center }
+        .transformLatest { (lat, lon) ->
+            emit(PointState.Loading(lat, lon))
+            delay(500) // wait for the map to settle
+            emit(
+                try {
+                    PointState.Ready(lat, lon, snowPoints.fetch(lat, lon))
+                } catch (e: IOException) {
+                    PointState.Failed(lat, lon)
+                }
+            )
+        }
+        .stateIn(
+            viewModelScope,
+            SharingStarted.WhileSubscribed(5_000),
+            PointState.Loading(
+                MapBounds.CONUS_DEFAULT.centerLat,
+                MapBounds.CONUS_DEFAULT.centerLon
+            )
+        )
+
+    fun retryPoint() { pointRetry.update { it + 1 } }
 
     // --- Transient gesture state (GPU-only graphicsLayer transforms) ---
     // These provide instant visual feedback during an active gesture.
@@ -112,6 +150,9 @@ class MapViewModel @Inject constructor() : ViewModel() {
         pendingScale = 1f
         pendingOffsetX = 0f
         pendingOffsetY = 0f
+
+        // A plain tap leaves the map where it is
+        if (totalPanX == 0f && totalPanY == 0f && totalScale == 1f) return
 
         val newBounds = BoundsCalculator.applyPanAndZoom(
             bounds = _request.value.bounds,

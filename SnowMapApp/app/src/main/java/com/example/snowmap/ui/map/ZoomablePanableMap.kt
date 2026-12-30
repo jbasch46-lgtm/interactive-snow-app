@@ -67,12 +67,6 @@ fun ZoomablePanableMap(
                 .onSizeChanged { size ->
                     onSizeChanged(size.width, size.height)
                 }
-                .graphicsLayer(
-                    scaleX = pendingScale,
-                    scaleY = pendingScale,
-                    translationX = pendingOffsetX,
-                    translationY = pendingOffsetY
-                )
                 .pointerInput(imageUrl) {
                     awaitEachGesture {
                         // Wait for the first pointer down
@@ -113,6 +107,13 @@ fun ZoomablePanableMap(
                         )
                     }
                 }
+                // After pointerInput, so finger movement is measured on screen, not on the moving map
+                .graphicsLayer(
+                    scaleX = pendingScale,
+                    scaleY = pendingScale,
+                    translationX = pendingOffsetX,
+                    translationY = pendingOffsetY
+                )
         )
 
         // Loading indicator (semi-transparent overlay)

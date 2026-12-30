@@ -43,6 +43,7 @@ import com.google.android.gms.location.Priority
 import com.google.android.gms.tasks.CancellationTokenSource
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
+import java.time.LocalDate
 
 @SuppressLint("MissingPermission")
 @OptIn(ExperimentalMaterial3Api::class)
@@ -53,6 +54,7 @@ fun MapScreen(
     val request by viewModel.request.collectAsStateWithLifecycle()
     val mapImageUrl by viewModel.mapImageUrl.collectAsStateWithLifecycle()
     val legendUrl by viewModel.legendUrl.collectAsStateWithLifecycle()
+    val point by viewModel.point.collectAsStateWithLifecycle()
     val density = LocalDensity.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -204,6 +206,20 @@ fun MapScreen(
                     },
                     onSizeChanged = { w, h -> viewModel.setImageSize(w, h) },
                     modifier = Modifier.fillMaxSize()
+                )
+
+                Crosshair(modifier = Modifier.align(Alignment.Center))
+
+                PointReadout(
+                    state = point,
+                    moving = viewModel.pendingScale != 1f ||
+                        viewModel.pendingOffsetX != 0f || viewModel.pendingOffsetY != 0f,
+                    metric = request.metric,
+                    isPastDate = request.date != LocalDate.now(),
+                    onRetry = { viewModel.retryPoint() },
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(8.dp)
                 )
 
                 // Legend panel (floating, bottom-right)
