@@ -29,12 +29,19 @@ object AppModule {
 
         return OkHttpClient.Builder()
             .cache(httpCache)
-            // Force map images to cache for 1 hour even if server says no-cache
+            // Keep good images for a while even if the server says no-cache. Failures are never
+            // kept, so Retry really retries. Undated (latest) maps go stale sooner.
             .addNetworkInterceptor { chain ->
-                val response = chain.proceed(chain.request())
-                response.newBuilder()
-                    .header("Cache-Control", "max-age=3600, public")
-                    .build()
+                val request = chain.request()
+                val response = chain.proceed(request)
+                val isImage = response.body?.contentType()?.type == "image"
+                val dated = request.url.queryParameter("dy") != null
+                val cacheControl = when {
+                    !response.isSuccessful || !isImage -> "no-store"
+                    dated -> "max-age=3600, public"
+                    else -> "max-age=900, public"
+                }
+                response.newBuilder().header("Cache-Control", cacheControl).build()
             }
             .addInterceptor(
                 HttpLoggingInterceptor().apply {

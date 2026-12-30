@@ -6,15 +6,13 @@ import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Layers
 import androidx.compose.material.icons.filled.MyLocation
-import androidx.compose.material.icons.filled.RestartAlt
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -22,29 +20,31 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.snowmap.data.model.MapLayer
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
 import com.google.android.gms.tasks.CancellationTokenSource
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
+import java.time.format.DateTimeFormatter
 
-@SuppressLint("MissingPermission")
+private val DAY_FORMATTER = DateTimeFormatter.ofPattern("MMM d, yyyy")
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MapScreen(
@@ -53,7 +53,6 @@ fun MapScreen(
     val request by viewModel.request.collectAsStateWithLifecycle()
     val mapImageUrl by viewModel.mapImageUrl.collectAsStateWithLifecycle()
     val legendUrl by viewModel.legendUrl.collectAsStateWithLifecycle()
-    val density = LocalDensity.current
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -76,24 +75,14 @@ fun MapScreen(
         }
     }
 
-    // On first launch, auto-center on GPS if permission is already granted
-    LaunchedEffect(Unit) {
-        val hasFine = ContextCompat.checkSelfPermission(
-            context, Manifest.permission.ACCESS_FINE_LOCATION
-        ) == PackageManager.PERMISSION_GRANTED
-        val hasCoarse = ContextCompat.checkSelfPermission(
-            context, Manifest.permission.ACCESS_COARSE_LOCATION
-        ) == PackageManager.PERMISSION_GRANTED
-        if (hasFine || hasCoarse) {
-            fetchAndCenterLocation(context, viewModel, snackbarHostState)
-        }
-    }
-
-    if (viewModel.showLayerSheet) {
-        LayerSelectorSheet(
-            currentLayer = request.layer,
-            onLayerSelected = { viewModel.selectLayer(it) },
-            onDismiss = { viewModel.closeLayerSheet() }
+    if (viewModel.showOptions) {
+        OptionsSheet(
+            request = request,
+            onArea = { viewModel.showArea(it); viewModel.closeOptions() },
+            onDate = { viewModel.setDate(it) },
+            onMetric = { viewModel.setMetric(it) },
+            onLayer = { viewModel.selectLayer(it); viewModel.closeOptions() },
+            onDismiss = { viewModel.closeOptions() }
         )
     }
 
@@ -102,10 +91,17 @@ fun MapScreen(
         topBar = {
             TopAppBar(
                 title = {
-                    Text(
-                        text = "NOHRSC Snow Maps",
-                        style = MaterialTheme.typography.titleMedium
-                    )
+                    Column {
+                        Text(
+                            text = request.layer.displayName,
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                        Text(
+                            text = request.validTime?.let { "Morning of " + it.format(DAY_FORMATTER) }
+                                ?: "Latest from NOAA",
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                    }
                 },
                 actions = {
                     // GPS center button
@@ -135,18 +131,10 @@ fun MapScreen(
                             contentDescription = "Center on my location"
                         )
                     }
-                    // Units toggle
-                    TextButton(onClick = { viewModel.toggleMetric() }) {
-                        Text(
-                            text = if (request.metric) "Metric" else "US",
-                            style = MaterialTheme.typography.labelMedium
-                        )
-                    }
-                    // Reset view
-                    IconButton(onClick = { viewModel.resetView() }) {
+                    IconButton(onClick = { viewModel.openOptions() }) {
                         Icon(
-                            imageVector = Icons.Default.RestartAlt,
-                            contentDescription = "Reset to CONUS view"
+                            imageVector = Icons.Default.Tune,
+                            contentDescription = "Area, day, units and other maps"
                         )
                     }
                 },
@@ -157,22 +145,11 @@ fun MapScreen(
             )
         },
         bottomBar = {
-            DateTimePicker(
-                currentDate = request.date,
-                currentHour = request.hour,
-                onDateChanged = { viewModel.setDate(it) },
-                onHourChanged = { viewModel.setHour(it) },
-                onStepBack = { viewModel.stepDateBack() },
-                onStepForward = { viewModel.stepDateForward() }
-            )
-        },
-        floatingActionButton = {
-            ExtendedFloatingActionButton(
-                onClick = { viewModel.openLayerSheet() },
-                icon = {
-                    Icon(Icons.Default.Layers, contentDescription = null)
-                },
-                text = { Text(request.layer.displayName) }
+            DepthCard(
+                spot = viewModel.spot,
+                metric = request.metric,
+                showKey = request.layer == MapLayer.SNOW_DEPTH,
+                onRetry = { viewModel.readDepth(it.lat, it.lon) }
             )
         }
     ) { paddingValues ->
@@ -181,38 +158,30 @@ fun MapScreen(
                 .fillMaxSize()
                 .padding(paddingValues)
         ) {
-            BoxWithConstraints(
+            Box(
                 modifier = Modifier.fillMaxSize()
             ) {
-                val widthPx = with(density) { maxWidth.roundToPx() }
-                val heightPx = with(density) { maxHeight.roundToPx() }
-
-                LaunchedEffect(widthPx, heightPx) {
-                    viewModel.setImageSize(widthPx, heightPx)
-                }
-
                 ZoomablePanableMap(
                     imageUrl = mapImageUrl,
-                    pendingScale = viewModel.pendingScale,
-                    pendingOffsetX = viewModel.pendingOffsetX,
-                    pendingOffsetY = viewModel.pendingOffsetY,
-                    onPendingTransform = { panX, panY, scale ->
-                        viewModel.updatePendingTransform(panX, panY, scale)
-                    },
-                    onGestureEnd = { panX, panY, scale, cx, cy ->
-                        viewModel.onGestureEnd(panX, panY, scale, cx, cy)
-                    },
-                    onSizeChanged = { w, h -> viewModel.setImageSize(w, h) },
+                    imageBounds = request.bounds,
+                    viewBounds = viewModel.viewBounds,
+                    marker = viewModel.spot?.let { Offset(it.lon.toFloat(), it.lat.toFloat()) },
+                    onTap = viewModel::readDepth,
+                    onGesture = viewModel::onGesture,
+                    onGestureEnd = viewModel::onGestureEnd,
+                    onSizeChanged = viewModel::setImageSize,
                     modifier = Modifier.fillMaxSize()
                 )
 
-                // Legend panel (floating, bottom-right)
-                LegendPanel(
-                    legendUrl = legendUrl,
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(end = 8.dp, bottom = 80.dp) // above FAB
-                )
+                // The other maps have their own scales, so show NOAA's legend for those
+                if (request.layer != MapLayer.SNOW_DEPTH) {
+                    LegendPanel(
+                        legendUrl = legendUrl,
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(8.dp)
+                    )
+                }
             }
         }
     }
@@ -236,6 +205,8 @@ private suspend fun fetchAndCenterLocation(
         } else {
             snackbarHostState.showSnackbar("Could not get location — try again")
         }
+    } catch (e: CancellationException) {
+        throw e
     } catch (e: Exception) {
         snackbarHostState.showSnackbar("Location error: ${e.localizedMessage}")
     }
