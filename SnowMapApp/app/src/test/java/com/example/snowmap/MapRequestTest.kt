@@ -2,7 +2,7 @@ package com.example.snowmap
 
 import com.example.snowmap.data.model.MapBounds
 import com.example.snowmap.data.model.MapRequest
-import com.example.snowmap.data.model.SnowDepthClass
+import com.example.snowmap.data.model.SnowColors
 import com.example.snowmap.data.remote.BoundsCalculator
 import com.example.snowmap.data.remote.NohrscRepository
 import org.junit.Assert.assertEquals
@@ -20,7 +20,7 @@ class MapRequestTest {
     private val view = MapBounds.CONUS_DEFAULT.withAspect(w, h)
 
     private fun assertSquarePixels(b: MapBounds) =
-        assertEquals(b.lonRange / w, b.latRange / h, 1e-9)
+        assertEquals(b.lonRange / w, b.latRange * MapBounds.LAT_STRETCH / h, 1e-9)
 
     @Test fun `whole country view keeps its width and has square pixels`() {
         assertEquals(65.0, view.lonRange, 1e-9)
@@ -60,15 +60,32 @@ class MapRequestTest {
         val saved = Locale.getDefault()
         try {
             Locale.setDefault(Locale.GERMANY)
-            assertTrue(NohrscRepository.mapImageUrl(MapRequest()).contains("&min_x=-80.0000"))
+            assertTrue(NohrscRepository.mapImageUrl(MapRequest()).contains("&min_x=-76.7000"))
         } finally {
             Locale.setDefault(saved)
         }
     }
 
-    @Test fun `tall screens are shrunk without changing shape`() {
-        assertEquals(648 to 1200, NohrscRepository.imageSize(1080, 2000))
-        assertEquals(800 to 500, NohrscRepository.imageSize(800, 500))
+    @Test fun `pictures are asked for in the shape the server draws`() {
+        val (iw, ih) = NohrscRepository.imageSize(MapRequest(bounds = view, widthPx = w, heightPx = h))
+        assertEquals(view.lonRange / iw, view.latRange / ih, view.lonRange / iw * 0.002)
+        assertTrue(maxOf(iw, ih) <= 1200)
+    }
+
+    @Test fun `the legend address comes from NOAA's page with its version`() {
+        val page = """<img name="legend" src="legend.php?var=ssm_depth&amp;metric=0&amp;version=1">"""
+        assertEquals(
+            "https://www.nohrsc.noaa.gov/interactive/html/legend.php?var=ssm_depth&metric=0&version=1",
+            NohrscRepository.legendUrlIn(page)
+        )
+    }
+
+    @Test fun `grid file names`() {
+        assertTrue(NohrscRepository.gridUrl(null).endsWith("/zz_ssmv11036tS__T0001_latest.nc"))
+        assertTrue(
+            NohrscRepository.gridUrl(LocalDateTime.of(2026, 12, 9, 12, 0))
+                .endsWith("/zz_ssmv11036tS__T0001TTNATS2026120912HP001.nc")
+        )
     }
 
     @Test fun `today and later mean the latest map, past days their morning map`() {
@@ -78,10 +95,10 @@ class MapRequestTest {
         assertEquals(LocalDateTime.of(2026, 12, 29, 12, 0), MapRequest.timeOn(today.minusDays(1), today))
     }
 
-    @Test fun `depth colours match NOAA's legend and nothing else`() {
-        assertEquals(SnowDepthClass.C4, SnowDepthClass.fromRgb(0xFF84B5FF.toInt()))
-        assertEquals("4 to 10 in", SnowDepthClass.C4.label(metric = false))
-        assertEquals("10 to 25 cm", SnowDepthClass.C4.label(metric = true))
-        assertNull(SnowDepthClass.fromRgb(0x123456))
+    @Test fun `depths are written in inches or centimeters`() {
+        assertEquals("4.8", SnowColors.number(122, metric = false))
+        assertEquals("12.2", SnowColors.number(122, metric = true))
+        assertEquals("0", SnowColors.number(0, metric = false))
+        assertEquals("<0.1", SnowColors.number(1, metric = false))
     }
 }

@@ -10,8 +10,7 @@ data class MapRequest(
     val bounds: MapBounds = MapBounds.NORTHEAST,
     val widthPx: Int = 800,
     val heightPx: Int = 500,
-    val metric: Boolean = false,
-    val palette: Int = 0
+    val metric: Boolean = false
 ) {
     companion object {
         val EARLIEST_DATE: LocalDate = LocalDate.of(2002, 10, 1)

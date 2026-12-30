@@ -14,7 +14,13 @@ data class MapBounds(
     companion object {
         val CONUS_DEFAULT = MapBounds()
         /** New York and New England; a phone screen shows more to the north and south. */
-        val NORTHEAST = MapBounds(-80.0, -66.8, 38.5, 48.0)
+        val NORTHEAST = MapBounds(-76.7, -67.5, 41.0, 46.8)
+
+        /**
+         * A degree of latitude is drawn this much longer than a degree of longitude, which is
+         * right at 42 N. Without it the northern states look squashed.
+         */
+        const val LAT_STRETCH = 1.35
 
         const val MIN_RANGE = 1.0     // smallest longitude span (max zoom in)
         const val MAX_LON_RANGE = 70.0 // roughly CONUS width
@@ -22,21 +28,19 @@ data class MapBounds(
         // The view may not leave this box
         const val ABS_MIN_X = -180.0
         const val ABS_MAX_X = 0.0
-        const val ABS_MIN_Y = -30.0
-        const val ABS_MAX_Y = 90.0
+        const val ABS_MIN_Y = 0.0
+        const val ABS_MAX_Y = 75.0
     }
 
     /**
-     * Same center and width, with the height set so that one pixel covers the same number of
-     * degrees both ways. NOHRSC draws its maps like that and silently widens any box that
-     * does not match, after which the app's idea of what is on screen would be wrong.
+     * Same center and width, with the height set to fill the screen without distortion.
      */
     fun withAspect(widthPx: Int, heightPx: Int): MapBounds {
         if (widthPx <= 0 || heightPx <= 0) return this
         val maxLat = ABS_MAX_Y - ABS_MIN_Y
         val lon = lonRange.coerceIn(MIN_RANGE, MAX_LON_RANGE)
-            .coerceAtMost(maxLat * widthPx / heightPx)
-        val lat = lon * heightPx / widthPx
+            .coerceAtMost(maxLat * LAT_STRETCH * widthPx / heightPx)
+        val lat = lon * heightPx / widthPx / LAT_STRETCH
         return MapBounds(
             centerLon - lon / 2, centerLon + lon / 2,
             centerLat - lat / 2, centerLat + lat / 2

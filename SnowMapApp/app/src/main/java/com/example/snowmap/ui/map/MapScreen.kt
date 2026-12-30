@@ -5,35 +5,46 @@ import android.annotation.SuppressLint
 import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.MyLocation
-import androidx.compose.material.icons.filled.Tune
-import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material.icons.filled.Palette
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledIconButton
+import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.snowmap.data.model.MapBounds
 import com.example.snowmap.data.model.MapLayer
 import com.google.android.gms.location.LocationServices
 import com.google.android.gms.location.Priority
@@ -41,18 +52,21 @@ import com.google.android.gms.tasks.CancellationTokenSource
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
+import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.ZoneId
+import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 
-private val DAY_FORMATTER = DateTimeFormatter.ofPattern("MMM d, yyyy")
+private val DAY_FORMATTER = DateTimeFormatter.ofPattern("EEEE, MMM d, h a")
+private val OLD_DAY_FORMATTER = DateTimeFormatter.ofPattern("MMM d, yyyy, h a")
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MapScreen(
     viewModel: MapViewModel = hiltViewModel()
 ) {
     val request by viewModel.request.collectAsStateWithLifecycle()
     val mapImageUrl by viewModel.mapImageUrl.collectAsStateWithLifecycle()
-    val legendUrl by viewModel.legendUrl.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
@@ -86,106 +100,160 @@ fun MapScreen(
         )
     }
 
+    val centerOnMe: () -> Unit = {
+        val granted = listOf(
+            Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION
+        ).any { ContextCompat.checkSelfPermission(context, it) == PackageManager.PERMISSION_GRANTED }
+        if (granted) {
+            scope.launch { fetchAndCenterLocation(context, viewModel, snackbarHostState) }
+        } else {
+            permissionLauncher.launch(
+                arrayOf(
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION
+                )
+            )
+        }
+    }
+
+    val gridState = viewModel.gridState
+    val grid = (gridState as? GridState.Ready)?.grid
+    val view = viewModel.viewBounds
+    var pictureLoading by remember { mutableStateOf(false) }
+
     Scaffold(
         snackbarHost = { SnackbarHost(snackbarHostState) },
         topBar = {
-            TopAppBar(
-                title = {
-                    Column {
-                        Text(
-                            text = request.layer.displayName,
-                            style = MaterialTheme.typography.titleMedium
-                        )
-                        Text(
-                            text = request.validTime?.let { "Morning of " + it.format(DAY_FORMATTER) }
-                                ?: "Latest from NOAA",
-                            style = MaterialTheme.typography.bodySmall
-                        )
-                    }
-                },
-                actions = {
-                    // GPS center button
-                    IconButton(onClick = {
-                        val hasFine = ContextCompat.checkSelfPermission(
-                            context, Manifest.permission.ACCESS_FINE_LOCATION
-                        ) == PackageManager.PERMISSION_GRANTED
-                        val hasCoarse = ContextCompat.checkSelfPermission(
-                            context, Manifest.permission.ACCESS_COARSE_LOCATION
-                        ) == PackageManager.PERMISSION_GRANTED
-
-                        if (hasFine || hasCoarse) {
-                            scope.launch {
-                                fetchAndCenterLocation(context, viewModel, snackbarHostState)
-                            }
-                        } else {
-                            permissionLauncher.launch(
-                                arrayOf(
-                                    Manifest.permission.ACCESS_FINE_LOCATION,
-                                    Manifest.permission.ACCESS_COARSE_LOCATION
-                                )
-                            )
-                        }
-                    }) {
-                        Icon(
-                            imageVector = Icons.Default.MyLocation,
-                            contentDescription = "Center on my location"
-                        )
-                    }
-                    IconButton(onClick = { viewModel.openOptions() }) {
-                        Icon(
-                            imageVector = Icons.Default.Tune,
-                            contentDescription = "Area, day, units and other maps"
-                        )
-                    }
-                },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.primaryContainer,
-                    titleContentColor = MaterialTheme.colorScheme.onPrimaryContainer
-                )
+            DepthHeader(
+                state = gridState,
+                depthMm = grid?.depthMm(view.centerLat, view.centerLon),
+                metric = request.metric,
+                onRetry = viewModel::loadGrid
             )
         },
         bottomBar = {
-            DepthCard(
-                spot = viewModel.spot,
-                metric = request.metric,
-                showKey = request.layer == MapLayer.SNOW_DEPTH,
-                onRetry = { viewModel.readDepth(it.lat, it.lon) }
-            )
+            Column {
+                if (viewModel.showLegend && !viewModel.showsPicture) DepthLegend(request.metric)
+                DayBar(
+                    // The grid's hour only holds for the depth map
+                    label = dayLabel(
+                        if (request.layer == MapLayer.SNOW_DEPTH) grid?.validTime ?: request.validTime
+                        else request.validTime
+                    ),
+                    canGoForward = request.validTime != null,
+                    onBack = { viewModel.stepDay(-1) },
+                    onForward = { viewModel.stepDay(1) }
+                )
+            }
         }
     ) { paddingValues ->
         Box(
-            modifier = Modifier
+            Modifier
                 .fillMaxSize()
                 .padding(paddingValues)
         ) {
-            Box(
+            SnowMap(
+                grid = grid ?: viewModel.lastGrid,
+                showSnow = grid != null && !viewModel.showsPicture,
+                showCityDepths = grid != null && request.layer == MapLayer.SNOW_DEPTH,
+                picture = if (viewModel.showsPicture) {
+                    MapPicture(mapImageUrl, request.bounds, request.layer.zeroRgb)
+                } else {
+                    null
+                },
+                settledBounds = request.bounds,
+                viewBounds = view,
+                metric = request.metric,
+                onGesture = viewModel::onGesture,
+                onGestureEnd = viewModel::onGestureEnd,
+                onTap = viewModel::centerOn,
+                onSizeChanged = viewModel::setImageSize,
+                onPictureLoading = { pictureLoading = it },
+                onPictureError = {
+                    scope.launch { snackbarHostState.showSnackbar("Could not load this map from NOAA") }
+                },
                 modifier = Modifier.fillMaxSize()
-            ) {
-                ZoomablePanableMap(
-                    imageUrl = mapImageUrl,
-                    imageBounds = request.bounds,
-                    viewBounds = viewModel.viewBounds,
-                    marker = viewModel.spot?.let { Offset(it.lon.toFloat(), it.lat.toFloat()) },
-                    onTap = viewModel::readDepth,
-                    onGesture = viewModel::onGesture,
-                    onGestureEnd = viewModel::onGestureEnd,
-                    onSizeChanged = viewModel::setImageSize,
-                    modifier = Modifier.fillMaxSize()
-                )
+            )
 
-                // The other maps have their own scales, so show NOAA's legend for those
-                if (request.layer != MapLayer.SNOW_DEPTH) {
-                    LegendPanel(
-                        legendUrl = legendUrl,
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(8.dp)
+            if (request.layer != MapLayer.SNOW_DEPTH) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(8.dp)
+                ) {
+                    Text(
+                        request.layer.displayName,
+                        style = MaterialTheme.typography.labelLarge,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                     )
+                }
+            }
+            if (pictureLoading) {
+                CircularProgressIndicator(
+                    Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(12.dp)
+                        .size(28.dp)
+                )
+            }
+            if (viewModel.showLegend && viewModel.showsPicture) {
+                PictureLegend(
+                    viewModel.legendUrl,
+                    Modifier
+                        .align(Alignment.BottomStart)
+                        .padding(8.dp)
+                )
+            }
+
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(12.dp)
+            ) {
+                MapButton(Icons.Default.Home, "Back to the Northeast") {
+                    viewModel.showArea(MapBounds.NORTHEAST)
+                }
+                MapButton(Icons.Default.MyLocation, "Center on my location", centerOnMe)
+                MapButton(
+                    Icons.Default.Palette,
+                    if (viewModel.showLegend) "Hide legend" else "Show legend",
+                    viewModel::toggleLegend
+                )
+                FloatingActionButton(
+                    onClick = { viewModel.openOptions() },
+                    shape = CircleShape,
+                    containerColor = Color(0xFF9B0000),
+                    contentColor = Color.White
+                ) {
+                    Icon(Icons.Default.Menu, "Area, day, units and other maps")
                 }
             }
         }
     }
 }
+
+@Composable
+private fun MapButton(icon: ImageVector, label: String, onClick: () -> Unit) {
+    FilledIconButton(
+        onClick = onClick,
+        colors = IconButtonDefaults.filledIconButtonColors(
+            containerColor = Color(0x99303030),
+            contentColor = Color(0xFFFFF3E0)
+        ),
+        modifier = Modifier.size(48.dp)
+    ) {
+        Icon(icon, label, Modifier.size(28.dp))
+    }
+}
+
+/** [utc] in the phone's time zone, or "Latest" while that time is not known yet. */
+private fun dayLabel(utc: LocalDateTime?): String =
+    utc?.atZone(ZoneOffset.UTC)?.withZoneSameInstant(ZoneId.systemDefault())?.let {
+        it.format(if (it.year == LocalDate.now().year) DAY_FORMATTER else OLD_DAY_FORMATTER)
+    } ?: "Latest"
 
 /** Fetches the current best location and centers the map on it. Caller must ensure permission. */
 @SuppressLint("MissingPermission")

@@ -10,8 +10,9 @@ import com.example.snowmap.data.model.MapLayer
 import com.example.snowmap.data.model.MapRequest
 import com.example.snowmap.data.remote.BoundsCalculator
 import com.example.snowmap.data.remote.NohrscRepository
-import com.example.snowmap.data.model.SnowDepthClass
-import com.example.snowmap.data.remote.SnowDepthReader
+import com.example.snowmap.data.remote.NoGridException
+import com.example.snowmap.data.remote.SnowGrid
+import com.example.snowmap.data.remote.SnowRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -27,18 +28,18 @@ import java.io.IOException
 import java.time.LocalDate
 import javax.inject.Inject
 
-sealed interface DepthReading {
-    data object Loading : DepthReading
-    data object Failed : DepthReading
-    /** [depth] is null where NOAA shows no snow. */
-    data class Known(val depth: SnowDepthClass?) : DepthReading
+/** Where the depth numbers and the snow on the map come from. */
+sealed interface GridState {
+    data object Loading : GridState
+    data object Failed : GridState
+    /** Too long ago: NOAA only has pictures left. */
+    data object PicturesOnly : GridState
+    data class Ready(val grid: SnowGrid) : GridState
 }
-
-data class Spot(val lat: Double, val lon: Double, val reading: DepthReading)
 
 @HiltViewModel
 class MapViewModel @Inject constructor(
-    private val depthReader: SnowDepthReader
+    private val snow: SnowRepository
 ) : ViewModel() {
 
     // --- Core map request state ---
@@ -48,11 +49,6 @@ class MapViewModel @Inject constructor(
     // --- Derived URL strings ---
     val mapImageUrl: StateFlow<String> = _request
         .map { NohrscRepository.mapImageUrl(it) }
-        .distinctUntilChanged()
-        .stateIn(viewModelScope, SharingStarted.Eagerly, "")
-
-    val legendUrl: StateFlow<String> = _request
-        .map { NohrscRepository.legendUrl(it) }
         .distinctUntilChanged()
         .stateIn(viewModelScope, SharingStarted.Eagerly, "")
 
@@ -67,25 +63,56 @@ class MapViewModel @Inject constructor(
     private var mapWidthPx = 0
     private var mapHeightPx = 0
 
-    // --- The place whose snow depth is shown ---
-    var spot by mutableStateOf<Spot?>(null)
+    // --- Snow depth grid ---
+    var gridState by mutableStateOf<GridState>(GridState.Loading)
         private set
-    private var depthJob: Job? = null
+    /** The last grid that loaded. It keeps land and water on the map while another one loads. */
+    var lastGrid by mutableStateOf<SnowGrid?>(null)
+        private set
+    private var gridJob: Job? = null
+
+    /** Null while closed or loading. */
+    var legendUrl by mutableStateOf<String?>(null)
+        private set
+    private var legendJob: Job? = null
 
     // --- UI state ---
     var showOptions by mutableStateOf(false)
         private set
 
+    /** Closed when the app opens, so the map has the whole screen. */
+    var showLegend by mutableStateOf(false)
+        private set
+
+    init {
+        loadGrid()
+    }
+
     // --- Actions ---
 
-    fun selectLayer(layer: MapLayer) = updateRequest { copy(layer = layer) }
+    fun selectLayer(layer: MapLayer) {
+        updateRequest { copy(layer = layer) }
+        loadLegend()
+    }
+
+    fun toggleLegend() {
+        showLegend = !showLegend
+        loadLegend()
+    }
 
     fun setDate(date: LocalDate) {
         updateRequest { copy(validTime = MapRequest.timeOn(date)) }
-        spot?.let { readDepth(it.lat, it.lon) }
+        loadGrid()
+        loadLegend()
     }
 
-    fun setMetric(metric: Boolean) = updateRequest { copy(metric = metric) }
+    fun stepDay(days: Long) =
+        setDate((_request.value.validTime?.toLocalDate() ?: LocalDate.now()).plusDays(days))
+
+    fun setMetric(metric: Boolean) {
+        updateRequest { copy(metric = metric) }
+        loadLegend()
+    }
 
     fun showArea(area: MapBounds) = moveTo(area)
 
@@ -117,24 +144,50 @@ class MapViewModel @Inject constructor(
     fun centerOnLocation(lat: Double, lon: Double) {
         val halfLat = 1.45  // ~100 miles in degrees latitude
         val halfLon = halfLat / Math.cos(Math.toRadians(lat)).coerceIn(0.1, 1.0)
-        readDepth(lat, lon)
         moveTo(MapBounds(lon - halfLon, lon + halfLon, lat - halfLat, lat + halfLat))
     }
 
-    /** Looks up the snow depth at a place and marks it on the map. */
-    fun readDepth(lat: Double, lon: Double) {
-        depthJob?.cancel()
-        spot = Spot(lat, lon, DepthReading.Loading)
+    /** Brings a place under the cross in the middle of the map. */
+    fun centerOn(lat: Double, lon: Double) {
+        val dLon = lon - viewBounds.centerLon
+        val dLat = lat - viewBounds.centerLat
+        moveTo(with(viewBounds) { MapBounds(minX + dLon, maxX + dLon, minY + dLat, maxY + dLat) })
+    }
+
+    fun loadGrid() {
+        gridJob?.cancel()
+        gridState = GridState.Loading
         val time = _request.value.validTime
-        depthJob = viewModelScope.launch {
-            val reading = try {
-                DepthReading.Known(depthReader.read(lat, lon, time))
+        gridJob = viewModelScope.launch {
+            gridState = try {
+                val grid = snow.grid(time)
+                lastGrid = grid
+                GridState.Ready(grid)
+            } catch (e: NoGridException) {
+                GridState.PicturesOnly
             } catch (e: IOException) {
-                DepthReading.Failed
+                GridState.Failed
             }
-            spot = Spot(lat, lon, reading)
+            loadLegend()
         }
     }
+
+    private fun loadLegend() {
+        legendJob?.cancel()
+        legendUrl = null
+        if (!showLegend || !showsPicture) return
+        legendJob = viewModelScope.launch {
+            legendUrl = try {
+                snow.legendUrl(_request.value)
+            } catch (e: IOException) {
+                null
+            }
+        }
+    }
+
+    /** True when the map is one of NOAA's pictures instead of the depth grid. */
+    val showsPicture: Boolean
+        get() = _request.value.layer != MapLayer.SNOW_DEPTH || gridState == GridState.PicturesOnly
 
     private fun moveTo(bounds: MapBounds) {
         viewBounds = bounds.withAspect(mapWidthPx, mapHeightPx)

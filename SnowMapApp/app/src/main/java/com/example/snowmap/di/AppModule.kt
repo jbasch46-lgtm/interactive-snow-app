@@ -24,20 +24,23 @@ object AppModule {
     fun provideOkHttpClient(@ApplicationContext context: Context): OkHttpClient {
         val httpCache = Cache(
             directory = File(context.cacheDir, "http_cache"),
-            maxSize = 50L * 1024 * 1024  // 50 MB HTTP cache
+            maxSize = 100L * 1024 * 1024  // a snow depth grid is about 10 MB
         )
 
         return OkHttpClient.Builder()
             .cache(httpCache)
-            // Keep good images for a while even if the server says no-cache. Failures are never
-            // kept, so Retry really retries. Undated (latest) maps go stale sooner.
+            // Keep good answers for a while even if the server says no-cache. Failures are never
+            // kept, so Retry really retries. The latest maps and grid go stale sooner.
             .addNetworkInterceptor { chain ->
                 val request = chain.request()
                 val response = chain.proceed(request)
-                val isImage = response.body?.contentType()?.type == "image"
-                val dated = request.url.queryParameter("dy") != null
+                val dated = request.url.queryParameter("dy") != null ||
+                    "TTNATS" in request.url.encodedPath
+                // The map server reports problems as a web page with status 200
+                val notAMap = request.url.encodedPath.endsWith("map_only.php") &&
+                    response.body?.contentType()?.type != "image"
                 val cacheControl = when {
-                    !response.isSuccessful || !isImage -> "no-store"
+                    response.code != 304 && (!response.isSuccessful || notAMap) -> "no-store"
                     dated -> "max-age=3600, public"
                     else -> "max-age=900, public"
                 }
